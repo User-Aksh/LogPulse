@@ -1,0 +1,14 @@
+{
+  "name": "logpulse",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@elastic/elasticsearch": "^9.0.0",
+    "dotenv": "^16.4.7",
+    "express": "^5.0.1"
+  }
+}
