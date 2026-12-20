@@ -5,10 +5,14 @@ import helmet from 'helmet';
 import {rateLimit} from 'express-rate-limit';
 import { z } from 'zod';
 import { client, testConnection } from './elasticClient.js';
+import Redis from 'ioredis'
 
+
+const redis = new Redis(process.env.REDIS_URL)
 const PORT = process.env.PORT || 3000;
 const LOGS_INDEX = 'app-logs';
 const LOGPULSE_API_KEY = process.env.LOGPULSE_API_KEY;
+const QUEUE_KEY = 'logpulse:queue';
 
 if (!LOGPULSE_API_KEY) {
   console.error('LOGPULSE_API_KEY environment variable is required');
@@ -87,12 +91,10 @@ app.post('/logs', express.json({ limit: '10kb' }), async (req, res) => {
   }
 
   try {
-    const result = await client.index({
-      index: LOGS_INDEX,
-      document: parsed.data,
-    });
-    return res.status(201).json({ id: result._id });
-  } catch (error) {
+  await redis.rpush(QUEUE_KEY, JSON.stringify(parsed.data));
+  return res.status(202).json({ status: 'queued' });
+}
+catch (error) {
     console.error('Failed to index log:', error);
     return res.status(500).json({ error: 'Internal server error' });
   }
