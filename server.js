@@ -1,9 +1,73 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
+import helmet from 'helmet';
+import {rateLimit} from 'express-rate-limit';
+import { z } from 'zod';
 import { client, testConnection } from './elasticClient.js';
 
-const app = express();
 const PORT = process.env.PORT || 3000;
+const LOGS_INDEX = 'app-logs';
+const LOGPULSE_API_KEY = process.env.LOGPULSE_API_KEY;
+
+if (!LOGPULSE_API_KEY) {
+  console.error('LOGPULSE_API_KEY environment variable is required');
+  process.exit(1);
+}
+
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest();
+const expectedApiKeyHash = sha256(LOGPULSE_API_KEY);
+
+const LogLevelSchema = z.enum(['INFO', 'WARN', 'ERROR', 'DEBUG']);
+
+const LogSchema = z
+  .object({
+    service: z.string().trim().min(1).max(100),
+    level: LogLevelSchema,
+    message: z.string().trim().min(1).max(10000),
+    statusCode: z.number().int().min(100).max(599).optional(),
+    timestamp: z.string().datetime().default(() => new Date().toISOString()),
+  })
+  .strict();
+
+const LogQuerySchema = z.object({
+  q: z.string().trim().min(1).max(200).optional(),
+  level: LogLevelSchema.optional(),
+  service: z.string().trim().min(1).max(100).optional(),
+  size: z.coerce.number().int().min(1).max(100).default(20),
+  from: z.coerce.number().int().min(0).max(10000).default(0),
+});
+
+function formatZodErrors(issues) {
+  return issues.map((issue) => ({
+    path: issue.path.join('.'),
+    message: issue.message,
+  }));
+}
+
+function requireApiKey(req, res, next) {
+  const providedKey = req.get('x-api-key');
+  if (!providedKey) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const providedHash = sha256(providedKey);
+  if (!crypto.timingSafeEqual(expectedApiKeyHash, providedHash)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  return next();
+}
+
+const app = express();
+
+app.use(helmet());
+app.use(
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 100,
+    standardHeaders: true,
+    legacyHeaders: false,
+  })
+);
 
 app.get('/health', async (req, res) => {
   try {
@@ -12,6 +76,88 @@ app.get('/health', async (req, res) => {
   } catch {
     res.status(503).json({ status: 'error', elastic: 'disconnected' });
   }
+});
+
+app.use('/logs', requireApiKey);
+
+app.post('/logs', express.json({ limit: '10kb' }), async (req, res) => {
+  const parsed = LogSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ errors: formatZodErrors(parsed.error.issues) });
+  }
+
+  try {
+    const result = await client.index({
+      index: LOGS_INDEX,
+      document: parsed.data,
+    });
+    return res.status(201).json({ id: result._id });
+  } catch (error) {
+    console.error('Failed to index log:', error);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.get('/logs', async (req, res) => {
+  const parsed = LogQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({ errors: formatZodErrors(parsed.error.issues) });
+  }
+
+  const { q, level, service, size, from } = parsed.data;
+  const must = [];
+  const filter = [];
+
+  if (q !== undefined) {
+    must.push({ match: { message: q } });
+  }
+  if (level !== undefined) {
+    filter.push({ term: { 'level.keyword':level } });
+  }
+  if (service !== undefined) {
+    filter.push({ term: { 'service.keyword': service } });
+  }
+
+  try {
+    const result = await client.search({
+      index: LOGS_INDEX,
+      from,
+      size,
+      sort: [{ timestamp: 'desc' }],
+      query: {
+        bool: {
+          must,
+          filter,
+        },
+      },
+    });
+
+    const total =
+      typeof result.hits.total === 'number'
+        ? result.hits.total
+        : (result.hits.total?.value ?? 0);
+    const logs = result.hits.hits.map((hit) => hit._source);
+
+    return res.status(200).json({ total, logs });
+  } catch (error) {
+    const errorType = error?.meta?.body?.error?.type;
+    if (errorType === 'index_not_found_exception') {
+      return res.status(200).json({ total: 0, logs: [] });
+    }
+    console.error('Failed to query logs:', error);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.use((err, req, res, next) => {
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ errors: [{ path: '', message: 'Invalid JSON body' }] });
+  }
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ errors: [{ path: '', message: 'Payload too large' }] });
+  }
+  console.error('Unhandled error:', err);
+  return res.status(500).json({ error: 'Internal server error' });
 });
 
 try {
