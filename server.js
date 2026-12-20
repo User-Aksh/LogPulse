@@ -4,11 +4,17 @@ import express from 'express';
 import helmet from 'helmet';
 import {rateLimit} from 'express-rate-limit';
 import { z } from 'zod';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { existsSync } from 'node:fs';
 import { client, testConnection } from './elasticClient.js';
 import Redis from 'ioredis'
 
 
-const redis = new Redis(process.env.REDIS_URL)
+const redis = new Redis(process.env.REDIS_URL);
+redis.on('error', (error) => {
+  console.error('Redis error:', error.message);
+});
 const PORT = process.env.PORT || 3000;
 const LOGS_INDEX = 'app-logs';
 const LOGPULSE_API_KEY = process.env.LOGPULSE_API_KEY;
@@ -62,16 +68,31 @@ function requireApiKey(req, res, next) {
 }
 
 const app = express();
+const distDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'dist');
 
-app.use(helmet());
 app.use(
-  rateLimit({
-    windowMs: 15 * 60 * 1000,
-    limit: 100,
-    standardHeaders: true,
-    legacyHeaders: false,
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        ...helmet.contentSecurityPolicy.getDefaultDirectives(),
+        'style-src': ["'self'", 'https://fonts.googleapis.com'],
+        'font-src': ["'self'", 'https://fonts.gstatic.com'],
+      },
+    },
   })
 );
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 2000,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+app.use(express.static(distDir));
+app.get('/', (req, res, next) => {
+  if (existsSync(path.join(distDir, 'index.html'))) return res.sendFile(path.join(distDir, 'index.html'));
+  return next();
+});
 
 app.get('/health', async (req, res) => {
   try {
@@ -82,7 +103,7 @@ app.get('/health', async (req, res) => {
   }
 });
 
-app.use('/logs', requireApiKey);
+app.use('/logs', apiLimiter, requireApiKey);
 
 app.post('/logs', express.json({ limit: '10kb' }), async (req, res) => {
   const parsed = LogSchema.safeParse(req.body);
@@ -95,7 +116,76 @@ app.post('/logs', express.json({ limit: '10kb' }), async (req, res) => {
   return res.status(202).json({ status: 'queued' });
 }
 catch (error) {
-    console.error('Failed to index log:', error);
+    console.error('Failed to enqueue log:', error);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.get('/logs/stats', async (req, res) => {
+  try {
+    const [esResult, queueDepth] = await Promise.all([
+      client.search({
+        index: LOGS_INDEX,
+        size: 0,
+        track_total_hits: true,
+        aggs: {
+          by_level: {
+            terms: { field: 'level.keyword', size: 10 },
+          },
+          by_service: {
+            terms: { field: 'service.keyword', size: 50 },
+            aggs: {
+              errors: { filter: { term: { 'level.keyword': 'ERROR' } } },
+              latest: { max: { field: 'timestamp' } },
+            },
+          },
+          timeline: {
+            auto_date_histogram: {
+              field: 'timestamp',
+              buckets: 24,
+            },
+          },
+        },
+      }),
+      redis.llen(QUEUE_KEY).catch(() => 0),
+    ]);
+
+    const total =
+      typeof esResult.hits.total === 'number'
+        ? esResult.hits.total
+        : (esResult.hits.total?.value ?? 0);
+
+    const byLevel = { INFO: 0, WARN: 0, ERROR: 0, DEBUG: 0 };
+    for (const bucket of esResult.aggregations?.by_level?.buckets ?? []) {
+      if (bucket.key in byLevel) byLevel[bucket.key] = bucket.doc_count;
+    }
+
+    const services = (esResult.aggregations?.by_service?.buckets ?? []).map((bucket) => ({
+      name: bucket.key,
+      count: bucket.doc_count,
+      errors: bucket.errors?.doc_count ?? 0,
+      latestTimestamp: bucket.latest?.value_as_string ?? null,
+    }));
+
+    const timeline = (esResult.aggregations?.timeline?.buckets ?? []).map((bucket) => ({
+      timestamp: bucket.key_as_string,
+      count: bucket.doc_count,
+    }));
+
+    return res.status(200).json({ total, queueDepth, byLevel, services, timeline });
+  } catch (error) {
+    const errorType = error?.meta?.body?.error?.type;
+    if (errorType === 'index_not_found_exception') {
+      const queueDepth = await redis.llen(QUEUE_KEY).catch(() => 0);
+      return res.status(200).json({
+        total: 0,
+        queueDepth,
+        byLevel: { INFO: 0, WARN: 0, ERROR: 0, DEBUG: 0 },
+        services: [],
+        timeline: [],
+      });
+    }
+    console.error('Failed to query log stats:', error);
     return res.status(500).json({ error: 'Internal server error' });
   }
 });
