@@ -1,10 +1,24 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
+import os from 'node:os';
 import Redis from 'ioredis';
-import { client, testConnection } from './elasticClient.js';
+import { client, ensureIndexSetup, testConnection } from './elasticClient.js';
+import {
+  DLQ_STREAM_KEY,
+  LOGS_INDEX,
+  RETRY_HASH_KEY,
+  STREAM_GROUP,
+  STREAM_KEY,
+  WORKER_BACKOFF_BASE_MS,
+  WORKER_BACKOFF_MAX_MS,
+  WORKER_BATCH_SIZE,
+  WORKER_CLAIM_IDLE_MS,
+  WORKER_MAX_RETRIES,
+} from './config.js';
 
-const LOGS_INDEX = 'app-logs';
-const QUEUE_KEY = 'logpulse:queue';
-const BATCH_SIZE = 100;
+const CONSUMER_NAME =
+  process.env.WORKER_CONSUMER_NAME ||
+  `${os.hostname()}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
 
 const redis = new Redis(process.env.REDIS_URL);
 
@@ -12,34 +26,191 @@ redis.on('error', (error) => {
   console.error('Redis error:', error.message);
 });
 
-async function flushBatch(items) {
-  if (!items.length) return;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function computeBackoffMs(attempt) {
+  const safeAttempt = Math.max(1, attempt);
+  const delay = WORKER_BACKOFF_BASE_MS * 2 ** (safeAttempt - 1);
+  return Math.min(WORKER_BACKOFF_MAX_MS, delay);
+}
+
+function parseFieldArray(fieldArray) {
+  const fields = {};
+  for (let i = 0; i < fieldArray.length; i += 2) {
+    fields[fieldArray[i]] = fieldArray[i + 1];
+  }
+  return fields;
+}
+
+function parseStreamResponse(response) {
+  if (!Array.isArray(response) || response.length === 0) return [];
+  const entries = [];
+  for (const [, messages] of response) {
+    for (const [id, fieldArray] of messages) {
+      entries.push({ id, fields: parseFieldArray(fieldArray) });
+    }
+  }
+  return entries;
+}
+
+function parseAutoClaimResponse(response) {
+  if (!Array.isArray(response) || !Array.isArray(response[1])) return [];
+  return response[1]
+    .filter((item) => Array.isArray(item) && Array.isArray(item[1]))
+    .map(([id, fieldArray]) => ({ id, fields: parseFieldArray(fieldArray) }));
+}
+
+function isDuplicateError(actionResult) {
+  const status = actionResult?.status;
+  const type = actionResult?.error?.type;
+  return status === 409 || type === 'version_conflict_engine_exception';
+}
+
+function isPermanentError(actionResult) {
+  const status = Number(actionResult?.status);
+  if (!Number.isFinite(status)) return false;
+  // 408 (timeout), 409 (conflict/duplicate), and 429 (throttled) are not permanent bad-document errors
+  return status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429;
+}
+
+async function ensureConsumerGroup() {
+  try {
+    await redis.xgroup('CREATE', STREAM_KEY, STREAM_GROUP, '0', 'MKSTREAM');
+    console.log(`Created consumer group "${STREAM_GROUP}" on stream "${STREAM_KEY}"`);
+  } catch (error) {
+    if (error?.message?.includes('BUSYGROUP')) {
+      return;
+    }
+    throw error;
+  }
+}
+
+async function moveToDlq(entry, reason, attempts, errorDetail) {
+  // Write to DLQ first so a crash before XACK never drops the message
+  await redis.xadd(
+    DLQ_STREAM_KEY,
+    '*',
+    'originalId',
+    entry.id,
+    'docId',
+    entry.fields.id || '',
+    'reason',
+    reason,
+    'attempts',
+    String(attempts),
+    'error',
+    typeof errorDetail === 'string' ? errorDetail : JSON.stringify(errorDetail),
+    'payload',
+    entry.fields.payload || '',
+    'failedAt',
+    new Date().toISOString()
+  );
+}
+
+async function acknowledge(ids) {
+  if (!ids.length) return;
+  await redis.xack(STREAM_KEY, STREAM_GROUP, ...ids);
+  await redis.hdel(RETRY_HASH_KEY, ...ids);
+}
+
+async function flushBatch(entries) {
+  if (!entries.length) return { transientFailures: 0, maxAttempt: 0 };
+
+  const ackIds = [];
   const operations = [];
-  for (const raw of items) {
+  const validEntries = [];
+
+  for (const entry of entries) {
+    const raw = entry.fields.payload;
+    if (typeof raw !== 'string' || !raw.length) {
+      console.error(`Moving stream entry ${entry.id} to DLQ: missing payload`);
+      await moveToDlq(entry, 'missing_payload', 1, 'Stream entry has no payload field');
+      ackIds.push(entry.id);
+      continue;
+    }
+
     try {
-      const doc = JSON.parse(raw);
-      operations.push({ index: { _index: LOGS_INDEX } }, doc);
-    } catch {
-      console.error('Skipping invalid JSON payload from queue');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Payload must be a JSON object');
+      }
+      const docId = parsed.id || entry.fields.id || entry.id;
+      const doc = {
+        ...parsed,
+        id: docId,
+        '@timestamp': parsed['@timestamp'] || parsed.timestamp || new Date().toISOString(),
+      };
+      operations.push({ create: { _index: LOGS_INDEX, _id: docId } }, doc);
+      validEntries.push(entry);
+    } catch (error) {
+      console.error(`Moving stream entry ${entry.id} to DLQ: invalid JSON`);
+      await moveToDlq(entry, 'invalid_json', 1, error.message);
+      ackIds.push(entry.id);
     }
   }
 
-  if (!operations.length) return;
+  let transientFailures = 0;
+  let maxAttempt = 0;
 
-  const result = await client.bulk({ operations });
-  if (result.errors) {
-    const failed = result.items.filter((item) => item.index?.error).length;
-    console.error(`Bulk index completed with ${failed} error(s)`);
+  if (operations.length > 0) {
+    const result = await client.bulk({ operations });
+    const items = result.items || [];
+
+    for (let i = 0; i < validEntries.length; i += 1) {
+      const entry = validEntries[i];
+      const actionResult = items[i]?.create || items[i]?.index;
+
+      if (!actionResult?.error) {
+        ackIds.push(entry.id);
+        continue;
+      }
+
+      if (isDuplicateError(actionResult)) {
+        // Already indexed on an earlier attempt; safe to acknowledge idempotently
+        ackIds.push(entry.id);
+        continue;
+      }
+
+      const attempts = await redis.hincrby(RETRY_HASH_KEY, entry.id, 1);
+
+      if (isPermanentError(actionResult)) {
+        console.error(`Permanent index error for entry ${entry.id}; moving to DLQ`);
+        await moveToDlq(entry, 'permanent_index_error', attempts, actionResult.error);
+        ackIds.push(entry.id);
+        continue;
+      }
+
+      if (attempts >= WORKER_MAX_RETRIES) {
+        console.error(`Entry ${entry.id} exceeded ${WORKER_MAX_RETRIES} retries; moving to DLQ`);
+        await moveToDlq(entry, 'max_retries_exceeded', attempts, actionResult.error);
+        ackIds.push(entry.id);
+        continue;
+      }
+
+      transientFailures += 1;
+      maxAttempt = Math.max(maxAttempt, attempts);
+      console.warn(
+        `Transient index error for entry ${entry.id} (attempt ${attempts}/${WORKER_MAX_RETRIES}); leaving pending for retry`
+      );
+    }
   }
+
+  await acknowledge(ackIds);
+  return { transientFailures, maxAttempt };
 }
 
 async function run() {
   await testConnection();
+  await ensureIndexSetup();
   await redis.ping();
-  console.log('Worker listening on Redis queue:', QUEUE_KEY);
+  await ensureConsumerGroup();
+  console.log(
+    `Worker "${CONSUMER_NAME}" consuming stream "${STREAM_KEY}" (group: "${STREAM_GROUP}", DLQ: "${DLQ_STREAM_KEY}")`
+  );
 
   let running = true;
+  let consecutiveFailures = 0;
+
   const shutdown = () => {
     running = false;
   };
@@ -48,23 +219,51 @@ async function run() {
 
   while (running) {
     try {
-      const res = await redis.blpop(QUEUE_KEY, 2);
-      if (!res) continue;
+      // First reclaim any stale pending entries left behind by crashed or retrying consumers
+      const claimedRaw = await redis.xautoclaim(
+        STREAM_KEY,
+        STREAM_GROUP,
+        CONSUMER_NAME,
+        WORKER_CLAIM_IDLE_MS,
+        '0-0',
+        'COUNT',
+        WORKER_BATCH_SIZE
+      );
+      let entries = parseAutoClaimResponse(claimedRaw);
 
-      const batch = [res[1]];
-      if (BATCH_SIZE > 1) {
-        const extra = await redis.lpop(QUEUE_KEY, BATCH_SIZE - 1);
-        if (Array.isArray(extra)) {
-          batch.push(...extra);
-        } else if (extra) {
-          batch.push(extra);
-        }
+      if (entries.length === 0) {
+        const readRaw = await redis.xreadgroup(
+          'GROUP',
+          STREAM_GROUP,
+          CONSUMER_NAME,
+          'COUNT',
+          WORKER_BATCH_SIZE,
+          'BLOCK',
+          2000,
+          'STREAMS',
+          STREAM_KEY,
+          '>'
+        );
+        entries = parseStreamResponse(readRaw);
       }
 
-      await flushBatch(batch);
+      if (entries.length === 0) {
+        consecutiveFailures = 0;
+        continue;
+      }
+
+      const { transientFailures, maxAttempt } = await flushBatch(entries);
+      if (transientFailures > 0) {
+        consecutiveFailures = maxAttempt;
+        await sleep(computeBackoffMs(consecutiveFailures));
+      } else {
+        consecutiveFailures = 0;
+      }
     } catch (error) {
-      console.error('Worker loop error:', error);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      consecutiveFailures += 1;
+      const delay = computeBackoffMs(consecutiveFailures);
+      console.error(`Worker loop error (backoff ${delay}ms):`, error.message);
+      await sleep(delay);
     }
   }
 
