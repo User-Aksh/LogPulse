@@ -19,10 +19,6 @@ export function buildIndexTemplateBody() {
     data_stream: {},
     priority: 200,
     template: {
-      settings: {
-        number_of_shards: 1,
-        number_of_replicas: 0,
-      },
       lifecycle: {
         data_retention: LOGS_RETENTION,
       },
