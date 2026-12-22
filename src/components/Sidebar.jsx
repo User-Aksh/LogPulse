@@ -11,11 +11,7 @@ export function Sidebar({ view, onSelectView, authenticated, onLogout }) {
           onSelectView('explorer');
         }}
       >
-        <span className="brand-icon">
-          <i />
-          <i />
-          <i />
-        </span>
+        <img className="brand-icon" src="/logo.png" alt="LogPulse logo" />
         <span>
           log<span className="brand-light">pulse</span>
         </span>
