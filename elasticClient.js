@@ -54,7 +54,11 @@ export async function ensureIndexSetup() {
     console.log(`Created Elasticsearch data stream "${LOGS_INDEX}" (retention: ${LOGS_RETENTION})`);
   } catch (error) {
     const errorType = error?.meta?.body?.error?.type;
-    if (errorType === 'resource_already_exists_exception') {
+    if (
+      errorType === 'resource_already_exists_exception' ||
+      errorType === 'illegal_state_exception'
+    ) {
+      console.log(`"${LOGS_INDEX}" already exists, skipping data stream creation.`);
       return;
     }
     throw error;
