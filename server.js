@@ -4,24 +4,8 @@ import express from 'express';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
+import { client, testConnection } from './elasticClient.js';
 import Redis from 'ioredis';
-import { client, ensureIndexSetup, testConnection } from './elasticClient.js';
-import {
-  ACTIVE_SERVICES_WINDOW,
-  DLQ_STREAM_KEY,
-  EMBEDDED_WORKER,
-  LOGS_INDEX,
-  MAX_QUEUE_LENGTH,
-  PORT,
-  SESSION_COOKIE_NAME,
-  SESSION_TTL_SECONDS,
-  STATS_CACHE_TTL_MS,
-  STREAM_KEY,
-} from './config.js';
-import { startWorker } from './worker.js';
 
 const redis = new Redis(process.env.REDIS_URL);
 redis.on('error', (error) => {
@@ -130,7 +114,6 @@ const LogLevelSchema = z.enum(['INFO', 'WARN', 'ERROR', 'DEBUG']);
 
 const LogSchema = z
   .object({
-    id: z.string().trim().min(1).max(128).optional(),
     service: z.string().trim().min(1).max(100),
     level: LogLevelSchema,
     message: z.string().trim().min(1).max(10000),
@@ -139,29 +122,12 @@ const LogSchema = z
   })
   .strict();
 
-const MAX_BATCH_SIZE = 500;
-const BatchLogObjectSchema = z.object({
-  logs: z.array(LogSchema).min(1).max(MAX_BATCH_SIZE),
-});
-const BatchLogArraySchema = z.array(LogSchema).min(1).max(MAX_BATCH_SIZE);
-
 const LogQuerySchema = z.object({
   q: z.string().trim().min(1).max(200).optional(),
   level: LogLevelSchema.optional(),
   service: z.string().trim().min(1).max(100).optional(),
   size: z.coerce.number().int().min(1).max(100).default(20),
-  cursor: z.string().trim().min(1).max(512).optional(),
-});
-
-const ACTIVE_WINDOW_OPTIONS = new Set(['1h', '6h', '24h', '7d', '30d']);
-const StatsQuerySchema = z.object({
-  activeWindow: z
-    .string()
-    .trim()
-    .refine((value) => ACTIVE_WINDOW_OPTIONS.has(value), {
-      message: 'activeWindow must be one of 1h, 6h, 24h, 7d, 30d',
-    })
-    .default(ACTIVE_WINDOW_OPTIONS.has(ACTIVE_SERVICES_WINDOW) ? ACTIVE_SERVICES_WINDOW : '24h'),
+  from: z.coerce.number().int().min(0).max(10000).default(0),
 });
 
 function formatZodErrors(issues) {
@@ -171,422 +137,63 @@ function formatZodErrors(issues) {
   }));
 }
 
-function encodeCursor(sortValues) {
-  return Buffer.from(JSON.stringify(sortValues), 'utf8').toString('base64url');
-}
-
-function decodeCursor(cursor) {
-  try {
-    const raw = Buffer.from(cursor, 'base64url').toString('utf8');
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length !== 2) return null;
-    if (typeof parsed[0] !== 'number' && typeof parsed[0] !== 'string') return null;
-    if (typeof parsed[1] !== 'string') return null;
-    return parsed;
-  } catch {
-    return null;
+function requireApiKey(req, res, next) {
+  const providedKey = req.get('x-api-key');
+  if (!providedKey) {
+    return res.status(401).json({ error: 'Unauthorized' });
   }
-}
-
-function normalizeLogForQueue(entry) {
-  const id = entry.id || crypto.randomUUID();
-  const timestamp = entry.timestamp || new Date().toISOString();
-  return {
-    id,
-    service: entry.service,
-    level: entry.level,
-    message: entry.message,
-    ...(entry.statusCode !== undefined ? { statusCode: entry.statusCode } : {}),
-    timestamp,
-    '@timestamp': timestamp,
-  };
-}
-
-async function getQueueStatus() {
-  try {
-    const [queueDepth, dlqDepth] = await Promise.all([
-      redis.xlen(STREAM_KEY),
-      redis.xlen(DLQ_STREAM_KEY),
-    ]);
-    return { queueDepth, dlqDepth, queueError: null };
-  } catch (error) {
-    return {
-      queueDepth: null,
-      dlqDepth: null,
-      queueError: error?.message || 'Unable to reach Redis',
-    };
+  const providedHash = sha256(providedKey);
+  if (!crypto.timingSafeEqual(expectedApiKeyHash, providedHash)) {
+    return res.status(401).json({ error: 'Unauthorized' });
   }
+  return next();
 }
-
-async function enqueueLogs(entries) {
-  const currentLength = await redis.xlen(STREAM_KEY);
-  if (currentLength + entries.length > MAX_QUEUE_LENGTH) {
-    return {
-      ok: false,
-      status: 503,
-      body: {
-        error: 'Ingestion queue is full',
-        queueDepth: currentLength,
-        maxQueueLength: MAX_QUEUE_LENGTH,
-      },
-    };
-  }
-
-  const normalized = entries.map(normalizeLogForQueue);
-  const pipeline = redis.pipeline();
-  for (const doc of normalized) {
-    pipeline.xadd(STREAM_KEY, '*', 'id', doc.id, 'payload', JSON.stringify(doc));
-  }
-  const results = await pipeline.exec();
-  const failed = results?.find(([err]) => err);
-  if (failed) {
-    throw failed[0];
-  }
-
-  return {
-    ok: true,
-    ids: normalized.map((doc) => doc.id),
-  };
-}
-
-function positiveEnvInt(name, fallback) {
-  const parsed = Number.parseInt(process.env[name] ?? '', 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-const SERVICE_BUCKET_LIMIT = positiveEnvInt('SERVICE_BUCKET_LIMIT', 500);
-
-const ingestLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  limit: positiveEnvInt('RATE_LIMIT_INGEST_PER_MIN', 6000),
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-
-const searchLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: positiveEnvInt('RATE_LIMIT_SEARCH_PER_15M', 1000),
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-
-const statsLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: positiveEnvInt('RATE_LIMIT_STATS_PER_15M', 600),
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: positiveEnvInt('RATE_LIMIT_AUTH_PER_15M', 30),
-  standardHeaders: true,
-  legacyHeaders: false,
-});
-
-const statsCache = new Map();
 
 const app = express();
-const distDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'dist');
 
+app.use(helmet());
 app.use(
-  helmet({
-    contentSecurityPolicy: {
-      directives: {
-        ...helmet.contentSecurityPolicy.getDefaultDirectives(),
-        'style-src': ["'self'", 'https://fonts.googleapis.com'],
-        'font-src': ["'self'", 'https://fonts.gstatic.com'],
-      },
-    },
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 100,
+    standardHeaders: true,
+    legacyHeaders: false,
   })
 );
 
-app.use(express.static(distDir));
-app.get('/', (req, res, next) => {
-  if (existsSync(path.join(distDir, 'index.html'))) {
-    return res.sendFile(path.join(distDir, 'index.html'));
-  }
-  return next();
-});
-
 app.get('/health', async (req, res) => {
-  const [esOk, redisOk, queue] = await Promise.all([
-    client
-      .ping()
-      .then(() => true)
-      .catch(() => false),
-    redis
-      .ping()
-      .then((reply) => reply === 'PONG')
-      .catch(() => false),
-    getQueueStatus(),
-  ]);
-
-  const healthy = esOk && redisOk && queue.queueError === null;
-  const payload = {
-    status: healthy ? 'ok' : 'error',
-    elastic: esOk ? 'connected' : 'disconnected',
-    redis: redisOk ? 'connected' : 'disconnected',
-    queueDepth: queue.queueDepth,
-    dlqDepth: queue.dlqDepth,
-    maxQueueLength: MAX_QUEUE_LENGTH,
-    ...(queue.queueError ? { queueError: queue.queueError } : {}),
-  };
-
-  return res.status(healthy ? 200 : 503).json(payload);
-});
-
-// Dashboard session endpoints (read-only access, HttpOnly cookie)
-app.post('/auth/login', authLimiter, express.json({ limit: '4kb' }), async (req, res) => {
-  const providedKey = req.body?.apiKey;
-  if (!keysMatch(providedKey, expectedReadKeyHash)) {
-    return res.status(401).json({ error: 'Invalid read API key' });
-  }
-
   try {
-    const token = crypto.randomBytes(32).toString('hex');
-    await redis.set(
-      `${SESSION_PREFIX}${token}`,
-      JSON.stringify({ role: 'reader', createdAt: new Date().toISOString() }),
-      'EX',
-      SESSION_TTL_SECONDS
-    );
-    setSessionCookie(res, token);
-    return res.status(200).json({
-      authenticated: true,
-      role: 'reader',
-      expiresIn: SESSION_TTL_SECONDS,
-    });
-  } catch (error) {
-    console.error('Failed to create session:', error);
-    return res.status(500).json({ error: 'Unable to create session' });
+    await client.ping();
+    res.status(200).json({ status: 'ok', elastic: 'connected' });
+  } catch {
+    res.status(503).json({ status: 'error', elastic: 'disconnected' });
   }
 });
 
-app.post('/auth/logout', async (req, res) => {
-  const cookies = parseCookies(req.headers.cookie);
-  const token = cookies[SESSION_COOKIE_NAME];
-  if (token) {
-    await redis.del(`${SESSION_PREFIX}${token}`).catch(() => {});
-  }
-  clearSessionCookie(res);
-  return res.status(200).json({ authenticated: false });
-});
+app.use('/logs', requireApiKey);
 
-app.get('/auth/session', async (req, res) => {
-  const valid = await hasValidSession(req);
-  if (!valid) {
-    return res.status(401).json({ authenticated: false });
-  }
-  return res.status(200).json({ authenticated: true, role: 'reader' });
-});
-
-// Ingestion endpoints (write API key only, dedicated high-throughput rate limit)
-app.post(
-  '/logs',
-  ingestLimiter,
-  requireWriteKey,
-  express.json({ limit: '16kb' }),
-  async (req, res) => {
-    const parsed = LogSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ errors: formatZodErrors(parsed.error.issues) });
-    }
-
-    try {
-      const result = await enqueueLogs([parsed.data]);
-      if (!result.ok) {
-        res.setHeader('Retry-After', '5');
-        return res.status(result.status).json(result.body);
-      }
-      return res.status(202).json({ status: 'queued', id: result.ids[0] });
-    } catch (error) {
-      console.error('Failed to enqueue log:', error);
-      return res.status(503).json({ error: 'Queue unavailable' });
-    }
-  }
-);
-
-app.post(
-  '/logs/batch',
-  ingestLimiter,
-  requireWriteKey,
-  express.json({ limit: '1mb' }),
-  async (req, res) => {
-    const parsed = Array.isArray(req.body)
-      ? BatchLogArraySchema.safeParse(req.body)
-      : BatchLogObjectSchema.safeParse(req.body);
-
-    if (!parsed.success) {
-      return res.status(400).json({ errors: formatZodErrors(parsed.error.issues) });
-    }
-
-    const entries = Array.isArray(parsed.data) ? parsed.data : parsed.data.logs;
-
-    try {
-      const result = await enqueueLogs(entries);
-      if (!result.ok) {
-        res.setHeader('Retry-After', '5');
-        return res.status(result.status).json(result.body);
-      }
-      return res.status(202).json({
-        status: 'queued',
-        count: result.ids.length,
-        ids: result.ids,
-      });
-    } catch (error) {
-      console.error('Failed to enqueue log batch:', error);
-      return res.status(503).json({ error: 'Queue unavailable' });
-    }
-  }
-);
-
-// Stats endpoint (read API key or dashboard session, cached, dedicated rate limit)
-app.get('/logs/stats', statsLimiter, requireReadAccess, async (req, res) => {
-  const parsed = StatsQuerySchema.safeParse(req.query);
+app.post('/logs', express.json({ limit: '10kb' }), async (req, res) => {
+  const parsed = LogSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ errors: formatZodErrors(parsed.error.issues) });
   }
 
-  const { activeWindow } = parsed.data;
-  const cached = statsCache.get(activeWindow);
-  if (cached && Date.now() - cached.timestamp < STATS_CACHE_TTL_MS) {
-    res.setHeader('X-Cache', 'HIT');
-    return res.status(200).json({ ...cached.data, cached: true });
-  }
-
   try {
-    const [esResult, queue] = await Promise.all([
-      client.search({
-        index: LOGS_INDEX,
-        size: 0,
-        track_total_hits: true,
-        aggs: {
-          by_level: {
-            terms: { field: 'level', size: 10 },
-          },
-          total_services: {
-            cardinality: { field: 'service' },
-          },
-          active_services: {
-            filter: {
-              range: {
-                '@timestamp': { gte: `now-${activeWindow}` },
-              },
-            },
-            aggs: {
-              count: { cardinality: { field: 'service' } },
-            },
-          },
-          by_service: {
-            terms: { field: 'service', size: SERVICE_BUCKET_LIMIT },
-            aggs: {
-              errors: { filter: { term: { level: 'ERROR' } } },
-              latest: { max: { field: 'timestamp' } },
-            },
-          },
-          timeline: {
-            auto_date_histogram: {
-              field: 'timestamp',
-              buckets: 24,
-            },
-          },
-        },
-      }),
-      getQueueStatus(),
-    ]);
-
-    const total =
-      typeof esResult.hits.total === 'number'
-        ? esResult.hits.total
-        : (esResult.hits.total?.value ?? 0);
-
-    const byLevel = { INFO: 0, WARN: 0, ERROR: 0, DEBUG: 0 };
-    for (const bucket of esResult.aggregations?.by_level?.buckets ?? []) {
-      if (bucket.key in byLevel) byLevel[bucket.key] = bucket.doc_count;
-    }
-
-    const services = (esResult.aggregations?.by_service?.buckets ?? []).map((bucket) => ({
-      name: bucket.key,
-      count: bucket.doc_count,
-      errors: bucket.errors?.doc_count ?? 0,
-      latestTimestamp: bucket.latest?.value_as_string ?? null,
-    }));
-
-    const totalServices = esResult.aggregations?.total_services?.value ?? services.length;
-    const activeServiceCount = esResult.aggregations?.active_services?.count?.value ?? 0;
-    const servicesTruncated =
-      (esResult.aggregations?.by_service?.sum_other_doc_count ?? 0) > 0;
-
-    const timeline = (esResult.aggregations?.timeline?.buckets ?? []).map((bucket) => ({
-      timestamp: bucket.key_as_string,
-      count: bucket.doc_count,
-    }));
-
-    const payload = {
-      total,
-      queueDepth: queue.queueDepth,
-      dlqDepth: queue.dlqDepth,
-      maxQueueLength: MAX_QUEUE_LENGTH,
-      queueError: queue.queueError,
-      byLevel,
-      services,
-      activeWindow,
-      activeServiceCount,
-      totalServices,
-      servicesTruncated,
-      timeline,
-      generatedAt: new Date().toISOString(),
-    };
-
-    statsCache.set(activeWindow, { timestamp: Date.now(), data: payload });
-    res.setHeader('X-Cache', 'MISS');
-    return res.status(200).json({ ...payload, cached: false });
+    await redis.rpush(QUEUE_KEY, JSON.stringify(parsed.data));
+    return res.status(202).json({ status: 'queued' });
   } catch (error) {
-    const errorType = error?.meta?.body?.error?.type;
-    if (errorType === 'index_not_found_exception') {
-      const queue = await getQueueStatus();
-      return res.status(200).json({
-        total: 0,
-        queueDepth: queue.queueDepth,
-        dlqDepth: queue.dlqDepth,
-        maxQueueLength: MAX_QUEUE_LENGTH,
-        queueError: queue.queueError,
-        byLevel: { INFO: 0, WARN: 0, ERROR: 0, DEBUG: 0 },
-        services: [],
-        activeWindow,
-        activeServiceCount: 0,
-        totalServices: 0,
-        servicesTruncated: false,
-        timeline: [],
-        generatedAt: new Date().toISOString(),
-        cached: false,
-      });
-    }
-    console.error('Failed to query log stats:', error);
+    console.error('Failed to queue log:', error);
     return res.status(500).json({ error: 'Internal server error' });
   }
 });
 
-// Search endpoint (read API key or dashboard session, search_after pagination, dedicated rate limit)
-app.get('/logs', searchLimiter, requireReadAccess, async (req, res) => {
+app.get('/logs', async (req, res) => {
   const parsed = LogQuerySchema.safeParse(req.query);
   if (!parsed.success) {
     return res.status(400).json({ errors: formatZodErrors(parsed.error.issues) });
   }
 
-  const { q, level, service, size, cursor } = parsed.data;
-
-  let searchAfter;
-  if (cursor !== undefined) {
-    searchAfter = decodeCursor(cursor);
-    if (!searchAfter) {
-      return res.status(400).json({
-        errors: [{ path: 'cursor', message: 'Invalid pagination cursor' }],
-      });
-    }
-  }
-
+  const { q, level, service, size, from } = parsed.data;
   const must = [];
   const filter = [];
 
@@ -601,47 +208,30 @@ app.get('/logs', searchLimiter, requireReadAccess, async (req, res) => {
   }
 
   try {
-    const searchParams = {
+    const result = await client.search({
       index: LOGS_INDEX,
+      from,
       size,
-      track_total_hits: true,
-      sort: [{ timestamp: 'desc' }, { id: 'asc' }],
+      sort: [{ timestamp: 'desc' }],
       query: {
         bool: {
           must,
           filter,
         },
       },
-    };
-
-    if (searchAfter) {
-      searchParams.search_after = searchAfter;
-    }
-
-    const result = await client.search(searchParams);
+    });
 
     const total =
       typeof result.hits.total === 'number'
         ? result.hits.total
         : (result.hits.total?.value ?? 0);
-    const hits = result.hits.hits ?? [];
-    const logs = hits.map((hit) => hit._source);
-    const lastHit = hits[hits.length - 1];
-    const nextCursor =
-      hits.length === size && Array.isArray(lastHit?.sort) && lastHit.sort.length === 2
-        ? encodeCursor(lastHit.sort)
-        : null;
+    const logs = result.hits.hits.map((hit) => hit._source);
 
-    return res.status(200).json({
-      total,
-      logs,
-      nextCursor,
-      hasMore: nextCursor !== null,
-    });
+    return res.status(200).json({ total, logs });
   } catch (error) {
     const errorType = error?.meta?.body?.error?.type;
     if (errorType === 'index_not_found_exception') {
-      return res.status(200).json({ total: 0, logs: [], nextCursor: null, hasMore: false });
+      return res.status(200).json({ total: 0, logs: [] });
     }
     console.error('Failed to query logs:', error);
     return res.status(500).json({ error: 'Internal server error' });
@@ -659,46 +249,42 @@ app.use((err, req, res, next) => {
   return res.status(500).json({ error: 'Internal server error' });
 });
 
+async function startQueueWorker() {
+  const workerRedis = new Redis(process.env.REDIS_URL);
+  console.log(`Worker listening on Redis queue "${QUEUE_KEY}"`);
+
+  while (true) {
+    try {
+      const result = await workerRedis.blpop(QUEUE_KEY, 0);
+      if (!result) continue;
+
+      const [, rawLog] = result;
+      const log = JSON.parse(rawLog);
+
+      await client.index({
+        index: LOGS_INDEX,
+        document: {
+          ...log,
+          '@timestamp': log.timestamp,
+        },
+      });
+
+      console.log(`Indexed log: [${log.level}] ${log.service} - ${log.message}`);
+    } catch (error) {
+      console.error('Worker failed to process log:', error);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+}
+
 try {
   await testConnection();
-  await ensureIndexSetup();
 } catch (error) {
-  console.error('Failed to initialize Elasticsearch:', error);
+  console.error('Failed to connect to Elasticsearch:', error);
   process.exit(1);
 }
 
-const server = app.listen(PORT, () => {
+app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
+  startQueueWorker();
 });
-
-let workerHandle = null;
-
-if (EMBEDDED_WORKER) {
-  console.log('EMBEDDED_WORKER=true — starting background worker inside server process');
-  startWorker({ skipInit: true })
-    .then((handle) => {
-      workerHandle = handle;
-    })
-    .catch((error) => {
-      console.error('Embedded worker failed to start:', error);
-    });
-}
-
-let shuttingDown = false;
-async function shutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`Received ${signal}, shutting down...`);
-  if (workerHandle) {
-    workerHandle.stop();
-  }
-  await new Promise((resolve) => server.close(resolve));
-  if (workerHandle) {
-    await workerHandle.done;
-  }
-  await redis.quit().catch(() => {});
-  process.exit(0);
-}
-
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
