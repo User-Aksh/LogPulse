@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import Redis from 'ioredis';
 import { client, ensureIndexSetup, testConnection } from './elasticClient.js';
 import {
@@ -19,12 +21,6 @@ import {
 const CONSUMER_NAME =
   process.env.WORKER_CONSUMER_NAME ||
   `${os.hostname()}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
-
-const redis = new Redis(process.env.REDIS_URL);
-
-redis.on('error', (error) => {
-  console.error('Redis error:', error.message);
-});
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -73,7 +69,7 @@ function isPermanentError(actionResult) {
   return status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429;
 }
 
-async function ensureConsumerGroup() {
+async function ensureConsumerGroup(redis) {
   try {
     await redis.xgroup('CREATE', STREAM_KEY, STREAM_GROUP, '0', 'MKSTREAM');
     console.log(`Created consumer group "${STREAM_GROUP}" on stream "${STREAM_KEY}"`);
@@ -85,7 +81,7 @@ async function ensureConsumerGroup() {
   }
 }
 
-async function moveToDlq(entry, reason, attempts, errorDetail) {
+async function moveToDlq(redis, entry, reason, attempts, errorDetail) {
   // Write to DLQ first so a crash before XACK never drops the message
   await redis.xadd(
     DLQ_STREAM_KEY,
@@ -107,13 +103,13 @@ async function moveToDlq(entry, reason, attempts, errorDetail) {
   );
 }
 
-async function acknowledge(ids) {
+async function acknowledge(redis, ids) {
   if (!ids.length) return;
   await redis.xack(STREAM_KEY, STREAM_GROUP, ...ids);
   await redis.hdel(RETRY_HASH_KEY, ...ids);
 }
 
-async function flushBatch(entries) {
+async function flushBatch(redis, entries) {
   if (!entries.length) return { transientFailures: 0, maxAttempt: 0 };
 
   const ackIds = [];
@@ -124,7 +120,7 @@ async function flushBatch(entries) {
     const raw = entry.fields.payload;
     if (typeof raw !== 'string' || !raw.length) {
       console.error(`Moving stream entry ${entry.id} to DLQ: missing payload`);
-      await moveToDlq(entry, 'missing_payload', 1, 'Stream entry has no payload field');
+      await moveToDlq(redis, entry, 'missing_payload', 1, 'Stream entry has no payload field');
       ackIds.push(entry.id);
       continue;
     }
@@ -144,7 +140,7 @@ async function flushBatch(entries) {
       validEntries.push(entry);
     } catch (error) {
       console.error(`Moving stream entry ${entry.id} to DLQ: invalid JSON`);
-      await moveToDlq(entry, 'invalid_json', 1, error.message);
+      await moveToDlq(redis, entry, 'invalid_json', 1, error.message);
       ackIds.push(entry.id);
     }
   }
@@ -175,14 +171,14 @@ async function flushBatch(entries) {
 
       if (isPermanentError(actionResult)) {
         console.error(`Permanent index error for entry ${entry.id}; moving to DLQ`);
-        await moveToDlq(entry, 'permanent_index_error', attempts, actionResult.error);
+        await moveToDlq(redis, entry, 'permanent_index_error', attempts, actionResult.error);
         ackIds.push(entry.id);
         continue;
       }
 
       if (attempts >= WORKER_MAX_RETRIES) {
         console.error(`Entry ${entry.id} exceeded ${WORKER_MAX_RETRIES} retries; moving to DLQ`);
-        await moveToDlq(entry, 'max_retries_exceeded', attempts, actionResult.error);
+        await moveToDlq(redis, entry, 'max_retries_exceeded', attempts, actionResult.error);
         ackIds.push(entry.id);
         continue;
       }
@@ -195,15 +191,23 @@ async function flushBatch(entries) {
     }
   }
 
-  await acknowledge(ackIds);
+  await acknowledge(redis, ackIds);
   return { transientFailures, maxAttempt };
 }
 
-async function run() {
-  await testConnection();
-  await ensureIndexSetup();
+export async function startWorker({ skipInit = false, registerSignalHandlers = false } = {}) {
+  // Dedicated connection so blocking XREADGROUP calls never stall API requests
+  const redis = new Redis(process.env.REDIS_URL);
+  redis.on('error', (error) => {
+    console.error('Worker Redis error:', error.message);
+  });
+
+  if (!skipInit) {
+    await testConnection();
+    await ensureIndexSetup();
+  }
   await redis.ping();
-  await ensureConsumerGroup();
+  await ensureConsumerGroup(redis);
   console.log(
     `Worker "${CONSUMER_NAME}" consuming stream "${STREAM_KEY}" (group: "${STREAM_GROUP}", DLQ: "${DLQ_STREAM_KEY}")`
   );
@@ -211,66 +215,83 @@ async function run() {
   let running = true;
   let consecutiveFailures = 0;
 
-  const shutdown = () => {
+  const stop = () => {
     running = false;
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
 
-  while (running) {
-    try {
-      // First reclaim any stale pending entries left behind by crashed or retrying consumers
-      const claimedRaw = await redis.xautoclaim(
-        STREAM_KEY,
-        STREAM_GROUP,
-        CONSUMER_NAME,
-        WORKER_CLAIM_IDLE_MS,
-        '0-0',
-        'COUNT',
-        WORKER_BATCH_SIZE
-      );
-      let entries = parseAutoClaimResponse(claimedRaw);
-
-      if (entries.length === 0) {
-        const readRaw = await redis.xreadgroup(
-          'GROUP',
-          STREAM_GROUP,
-          CONSUMER_NAME,
-          'COUNT',
-          WORKER_BATCH_SIZE,
-          'BLOCK',
-          2000,
-          'STREAMS',
-          STREAM_KEY,
-          '>'
-        );
-        entries = parseStreamResponse(readRaw);
-      }
-
-      if (entries.length === 0) {
-        consecutiveFailures = 0;
-        continue;
-      }
-
-      const { transientFailures, maxAttempt } = await flushBatch(entries);
-      if (transientFailures > 0) {
-        consecutiveFailures = maxAttempt;
-        await sleep(computeBackoffMs(consecutiveFailures));
-      } else {
-        consecutiveFailures = 0;
-      }
-    } catch (error) {
-      consecutiveFailures += 1;
-      const delay = computeBackoffMs(consecutiveFailures);
-      console.error(`Worker loop error (backoff ${delay}ms):`, error.message);
-      await sleep(delay);
-    }
+  if (registerSignalHandlers) {
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
   }
 
-  await redis.quit();
+  const loopPromise = (async () => {
+    try {
+      while (running) {
+        try {
+          // First reclaim any stale pending entries left behind by crashed or retrying consumers
+          const claimedRaw = await redis.xautoclaim(
+            STREAM_KEY,
+            STREAM_GROUP,
+            CONSUMER_NAME,
+            WORKER_CLAIM_IDLE_MS,
+            '0-0',
+            'COUNT',
+            WORKER_BATCH_SIZE
+          );
+          let entries = parseAutoClaimResponse(claimedRaw);
+
+          if (entries.length === 0) {
+            const readRaw = await redis.xreadgroup(
+              'GROUP',
+              STREAM_GROUP,
+              CONSUMER_NAME,
+              'COUNT',
+              WORKER_BATCH_SIZE,
+              'BLOCK',
+              2000,
+              'STREAMS',
+              STREAM_KEY,
+              '>'
+            );
+            entries = parseStreamResponse(readRaw);
+          }
+
+          if (entries.length === 0) {
+            consecutiveFailures = 0;
+            continue;
+          }
+
+          const { transientFailures, maxAttempt } = await flushBatch(redis, entries);
+          if (transientFailures > 0) {
+            consecutiveFailures = maxAttempt;
+            await sleep(computeBackoffMs(consecutiveFailures));
+          } else {
+            consecutiveFailures = 0;
+          }
+        } catch (error) {
+          if (!running) break;
+          consecutiveFailures += 1;
+          const delay = computeBackoffMs(consecutiveFailures);
+          console.error(`Worker loop error (backoff ${delay}ms):`, error.message);
+          await sleep(delay);
+        }
+      }
+    } finally {
+      await redis.quit().catch(() => {});
+    }
+  })();
+
+  return { stop, done: loopPromise };
 }
 
-run().catch((error) => {
-  console.error('Worker failed to start:', error);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  startWorker({ registerSignalHandlers: true })
+    .then(({ done }) => done)
+    .catch((error) => {
+      console.error('Worker failed to start:', error);
+      process.exit(1);
+    });
+}

@@ -12,6 +12,7 @@ import { client, ensureIndexSetup, testConnection } from './elasticClient.js';
 import {
   ACTIVE_SERVICES_WINDOW,
   DLQ_STREAM_KEY,
+  EMBEDDED_WORKER,
   LOGS_INDEX,
   MAX_QUEUE_LENGTH,
   PORT,
@@ -20,6 +21,7 @@ import {
   STATS_CACHE_TTL_MS,
   STREAM_KEY,
 } from './config.js';
+import { startWorker } from './worker.js';
 
 const redis = new Redis(process.env.REDIS_URL);
 redis.on('error', (error) => {
@@ -665,6 +667,38 @@ try {
   process.exit(1);
 }
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
 });
+
+let workerHandle = null;
+
+if (EMBEDDED_WORKER) {
+  console.log('EMBEDDED_WORKER=true — starting background worker inside server process');
+  startWorker({ skipInit: true })
+    .then((handle) => {
+      workerHandle = handle;
+    })
+    .catch((error) => {
+      console.error('Embedded worker failed to start:', error);
+    });
+}
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}, shutting down...`);
+  if (workerHandle) {
+    workerHandle.stop();
+  }
+  await new Promise((resolve) => server.close(resolve));
+  if (workerHandle) {
+    await workerHandle.done;
+  }
+  await redis.quit().catch(() => {});
+  process.exit(0);
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

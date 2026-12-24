@@ -24,3 +24,4 @@ export const STATS_CACHE_TTL_MS = positiveInt(process.env.STATS_CACHE_TTL_MS, 50
 export const SESSION_TTL_SECONDS = positiveInt(process.env.SESSION_TTL_SECONDS, 60 * 60 * 12);
 export const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME || 'logpulse_session';
 export const ACTIVE_SERVICES_WINDOW = process.env.ACTIVE_SERVICES_WINDOW || '24h';
+export const EMBEDDED_WORKER = process.env.EMBEDDED_WORKER === 'true';
