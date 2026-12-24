@@ -6,7 +6,7 @@ import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { client, testConnection } from './elasticClient.js';
 import Redis from 'ioredis';
-
+const QUEUE_KEY = 'logpulse:queue';
 const redis = new Redis(process.env.REDIS_URL);
 redis.on('error', (error) => {
   console.error('Redis error:', error.message);
