@@ -15,7 +15,7 @@ export async function testConnection() {
 
 export function buildIndexTemplateBody() {
   return {
-    index_patterns: ['${LOGS_INDEX}*'],
+    index_patterns: [`${LOGS_INDEX}*`],
     data_stream: {},
     priority: 200,
     template: {
