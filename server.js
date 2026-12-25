@@ -148,6 +148,7 @@ function formatZodErrors(issues) {
 }
 
 const app = express();
+app.set('trust proxy', 1);
 
 app.use(helmet());
 app.use(
@@ -179,6 +180,51 @@ app.post('/logs', requireWriteKey, express.json({ limit: '10kb' }), async (req, 
     return res.status(202).json({ status: 'queued' });
   } catch (error) {
     console.error('Failed to queue log:', error);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.get('/logs/stats', requireReadAccess, async (req, res) => {
+  try {
+    const result = await client.search({
+      index: LOGS_INDEX,
+      size: 0,
+      aggs: {
+        error_count: {
+          filter: { term: { level: 'ERROR' } },
+        },
+        services: {
+          terms: { field: 'service', size: 100 },
+        },
+      },
+    });
+
+    const total =
+      typeof result.hits.total === 'number'
+        ? result.hits.total
+        : (result.hits.total?.value ?? 0);
+    const errors = result.aggregations?.error_count?.doc_count ?? 0;
+    const services = (result.aggregations?.services?.buckets ?? []).map(
+      (b) => b.key
+    );
+
+    return res.status(200).json({
+      total,
+      errors,
+      activeServices: services.length,
+      services,
+    });
+  } catch (error) {
+    const errorType = error?.meta?.body?.error?.type;
+    if (errorType === 'index_not_found_exception') {
+      return res.status(200).json({
+        total: 0,
+        errors: 0,
+        activeServices: 0,
+        services: [],
+      });
+    }
+    console.error('Failed to query log stats:', error);
     return res.status(500).json({ error: 'Internal server error' });
   }
 });
