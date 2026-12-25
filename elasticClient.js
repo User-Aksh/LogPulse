@@ -8,8 +8,8 @@ export const client = new Client({
   },
 });
 
-export async function testConnection() {
-  await client.ping();
+export async function testConnection(es = client) {
+  await es.ping();
   console.log('Elasticsearch connection successful');
 }
 
@@ -43,24 +43,47 @@ export function buildIndexTemplateBody() {
   };
 }
 
-export async function ensureIndexSetup() {
-  await client.indices.putIndexTemplate({
+function errorType(error) {
+  return error?.meta?.body?.error?.type;
+}
+
+/**
+ * Creates the index template and data stream (idempotent).
+ *
+ * Migration note: older LogPulse versions wrote to a *regular* index called
+ * "app-logs". A data stream cannot share its name with an existing index, so we
+ * detect that case and fail with an actionable message instead of a cryptic error.
+ */
+export async function ensureIndexSetup(es = client) {
+  await es.indices.putIndexTemplate({
     name: LOGS_TEMPLATE_NAME,
     ...buildIndexTemplateBody(),
   });
 
   try {
-    await client.indices.createDataStream({ name: LOGS_INDEX });
+    await es.indices.getDataStream({ name: LOGS_INDEX });
+    console.log(`Data stream "${LOGS_INDEX}" already exists.`);
+    return;
+  } catch (error) {
+    if (error?.meta?.statusCode !== 404 && errorType(error) !== 'resource_not_found_exception') {
+      throw error;
+    }
+  }
+
+  const plainIndexExists = await es.indices.exists({ index: LOGS_INDEX });
+  if (plainIndexExists) {
+    throw new Error(
+      `A regular Elasticsearch index named "${LOGS_INDEX}" already exists (created by an older ` +
+        `LogPulse version), so the data stream cannot be created. Either set LOGS_INDEX to a new ` +
+        `name (e.g. "logpulse-logs"), or delete/reindex the old index: DELETE ${LOGS_INDEX}`
+    );
+  }
+
+  try {
+    await es.indices.createDataStream({ name: LOGS_INDEX });
     console.log(`Created Elasticsearch data stream "${LOGS_INDEX}" (retention: ${LOGS_RETENTION})`);
   } catch (error) {
-    const errorType = error?.meta?.body?.error?.type;
-    if (
-      errorType === 'resource_already_exists_exception' ||
-      errorType === 'illegal_state_exception'
-    ) {
-      console.log(`"${LOGS_INDEX}" already exists, skipping data stream creation.`);
-      return;
-    }
+    if (errorType(error) === 'resource_already_exists_exception') return;
     throw error;
   }
 }

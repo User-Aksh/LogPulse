@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import Redis from 'ioredis';
 import { client, ensureIndexSetup, testConnection } from './elasticClient.js';
 import {
+  DLQ_MAX_LENGTH,
   DLQ_STREAM_KEY,
   LOGS_INDEX,
   RETRY_HASH_KEY,
@@ -85,6 +86,9 @@ async function moveToDlq(redis, entry, reason, attempts, errorDetail) {
   // Write to DLQ first so a crash before XACK never drops the message
   await redis.xadd(
     DLQ_STREAM_KEY,
+    'MAXLEN',
+    '~',
+    String(DLQ_MAX_LENGTH),
     '*',
     'originalId',
     entry.id,
@@ -106,10 +110,13 @@ async function moveToDlq(redis, entry, reason, attempts, errorDetail) {
 async function acknowledge(redis, ids) {
   if (!ids.length) return;
   await redis.xack(STREAM_KEY, STREAM_GROUP, ...ids);
+  // XACK alone never removes entries: delete them so Redis memory stays flat
+  // and XLEN reflects the real backlog (used for queue depth + backpressure).
+  await redis.xdel(STREAM_KEY, ...ids);
   await redis.hdel(RETRY_HASH_KEY, ...ids);
 }
 
-async function flushBatch(redis, entries) {
+async function flushBatch(redis, es, entries) {
   if (!entries.length) return { transientFailures: 0, maxAttempt: 0 };
 
   const ackIds = [];
@@ -149,7 +156,7 @@ async function flushBatch(redis, entries) {
   let maxAttempt = 0;
 
   if (operations.length > 0) {
-    const result = await client.bulk({ operations });
+    const result = await es.bulk({ operations });
     const items = result.items || [];
 
     for (let i = 0; i < validEntries.length; i += 1) {
@@ -195,7 +202,11 @@ async function flushBatch(redis, entries) {
   return { transientFailures, maxAttempt };
 }
 
-export async function startWorker({ skipInit = false, registerSignalHandlers = false } = {}) {
+export async function startWorker({
+  skipInit = false,
+  registerSignalHandlers = false,
+  esClient = client,
+} = {}) {
   // Dedicated connection so blocking XREADGROUP calls never stall API requests
   const redis = new Redis(process.env.REDIS_URL);
   redis.on('error', (error) => {
@@ -203,8 +214,8 @@ export async function startWorker({ skipInit = false, registerSignalHandlers = f
   });
 
   if (!skipInit) {
-    await testConnection();
-    await ensureIndexSetup();
+    await testConnection(esClient);
+    await ensureIndexSetup(esClient);
   }
   await redis.ping();
   await ensureConsumerGroup(redis);
@@ -261,7 +272,7 @@ export async function startWorker({ skipInit = false, registerSignalHandlers = f
             continue;
           }
 
-          const { transientFailures, maxAttempt } = await flushBatch(redis, entries);
+          const { transientFailures, maxAttempt } = await flushBatch(redis, esClient, entries);
           if (transientFailures > 0) {
             consecutiveFailures = maxAttempt;
             await sleep(computeBackoffMs(consecutiveFailures));
