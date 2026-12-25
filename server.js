@@ -1,12 +1,24 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { client, testConnection } from './elasticClient.js';
 import Redis from 'ioredis';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = process.env.PORT || 3000;
+const LOGS_INDEX = 'app-logs';
 const QUEUE_KEY = 'logpulse:queue';
+const SESSION_PREFIX = 'logpulse:session:';
+const SESSION_COOKIE_NAME = 'logpulse_session';
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+
 const redis = new Redis(process.env.REDIS_URL);
 redis.on('error', (error) => {
   console.error('Redis error:', error.message);
@@ -33,8 +45,6 @@ function keysMatch(providedKey, expectedHash) {
   const providedHash = sha256(providedKey);
   return crypto.timingSafeEqual(expectedHash, providedHash);
 }
-
-const SESSION_PREFIX = 'logpulse:session:';
 
 function parseCookies(cookieHeader) {
   const cookies = {};
@@ -137,18 +147,6 @@ function formatZodErrors(issues) {
   }));
 }
 
-function requireApiKey(req, res, next) {
-  const providedKey = req.get('x-api-key');
-  if (!providedKey) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  const providedHash = sha256(providedKey);
-  if (!crypto.timingSafeEqual(expectedApiKeyHash, providedHash)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-  return next();
-}
-
 const app = express();
 
 app.use(helmet());
@@ -170,9 +168,7 @@ app.get('/health', async (req, res) => {
   }
 });
 
-app.use('/logs', requireApiKey);
-
-app.post('/logs', express.json({ limit: '10kb' }), async (req, res) => {
+app.post('/logs', requireWriteKey, express.json({ limit: '10kb' }), async (req, res) => {
   const parsed = LogSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ errors: formatZodErrors(parsed.error.issues) });
@@ -187,7 +183,7 @@ app.post('/logs', express.json({ limit: '10kb' }), async (req, res) => {
   }
 });
 
-app.get('/logs', async (req, res) => {
+app.get('/logs', requireReadAccess, async (req, res) => {
   const parsed = LogQuerySchema.safeParse(req.query);
   if (!parsed.success) {
     return res.status(400).json({ errors: formatZodErrors(parsed.error.issues) });
@@ -238,6 +234,14 @@ app.get('/logs', async (req, res) => {
   }
 });
 
+// Serve the built Vite frontend (dist/)
+const distPath = path.join(__dirname, 'dist');
+app.use(express.static(distPath));
+
+app.get('*', (req, res) => {
+  res.sendFile(path.join(distPath, 'index.html'));
+});
+
 app.use((err, req, res, next) => {
   if (err?.type === 'entity.parse.failed') {
     return res.status(400).json({ errors: [{ path: '', message: 'Invalid JSON body' }] });
@@ -283,8 +287,6 @@ try {
   console.error('Failed to connect to Elasticsearch:', error);
   process.exit(1);
 }
-
-const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
