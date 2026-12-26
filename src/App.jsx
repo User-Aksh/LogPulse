@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Sidebar } from './components/Sidebar.jsx';
 import { Topbar } from './components/Topbar.jsx';
 import { ExplorerView } from './components/ExplorerView.jsx';
@@ -7,6 +7,8 @@ import { LoginDialog } from './components/LoginDialog.jsx';
 import { useAuthSession } from './hooks/useAuthSession.js';
 import { useHealth } from './hooks/useHealth.js';
 import { useLogsData } from './hooks/useLogsData.js';
+import { useGuestData } from './hooks/useGuestData.js';
+import { IngestPanel } from './components/IngestPanel.jsx';
 import { usePageVisibility } from './hooks/usePageVisibility.js';
 
 export function App() {
@@ -21,7 +23,7 @@ export function App() {
   const auth = useAuthSession();
   const { healthy, health } = useHealth(isVisible);
 
-  const data = useLogsData({
+  const realData = useLogsData({
     authenticated: auth.authenticated,
     isVisible,
     view,
@@ -31,6 +33,30 @@ export function App() {
     autoRefresh,
     onUnauthorized: auth.markUnauthenticated,
   });
+
+  const guest = useGuestData({ service, level, query: debouncedQuery });
+  const data = guest.active ? guest : realData;
+  const { setLoginDialogOpen } = auth;
+
+  // A guest who reloads the page shouldn't be asked to sign in again
+  useEffect(() => {
+    if (guest.active && !auth.checking) setLoginDialogOpen(false);
+  }, [guest.active, auth.checking, setLoginDialogOpen]);
+
+  // When the demo ends, go back to the sign-in screen
+  const wasGuest = useRef(guest.active);
+  useEffect(() => {
+    if (wasGuest.current && !guest.active) {
+      handleClearFilters();
+      if (!auth.authenticated) setLoginDialogOpen(true);
+    }
+    wasGuest.current = guest.active;
+  }, [guest.active]);
+
+  // Signing in for real ends the demo
+  useEffect(() => {
+    if (auth.authenticated && guest.active) guest.exit();
+  }, [auth.authenticated, guest.active, guest.exit]);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(query.trim()), 250);
@@ -75,7 +101,7 @@ export function App() {
 
   const handleLogout = async () => {
     await auth.logout();
-    data.clearData();
+    realData.clearData();
   };
 
   return (
@@ -96,6 +122,21 @@ export function App() {
           onLogout={handleLogout}
         />
         <section className="content">
+          {guest.active && (
+            <div className="dialog-error" style={{ margin: '0 0 16px' }}>
+              Guest demo: sample data saved in this browser.
+            </div>
+          )}
+          {guest.active && (
+            <IngestPanel ingesting={guest.ingesting} history={guest.history} onIngest={guest.ingest}
+              canClear={guest.canClear}
+              onClear={() => {
+                handleClearFilters();
+                guest.clear();
+              }}
+              onExit={guest.exit}
+            />
+          )}
           {view === 'explorer' ? (
             <ExplorerView
               stats={data.stats}
@@ -150,11 +191,17 @@ export function App() {
         <LoginDialog
           error={auth.loginError}
           onSubmit={auth.login}
+          onGuest={() => {
+            handleClearFilters();
+            guest.start();
+            auth.setLoginError('');
+            auth.setLoginDialogOpen(false);
+          }}
           onClose={() => {
             auth.setLoginError('');
             auth.setLoginDialogOpen(false);
           }}
-          canClose={auth.authenticated}
+          canClose={auth.authenticated || guest.active}
         />
       )}
     </div>

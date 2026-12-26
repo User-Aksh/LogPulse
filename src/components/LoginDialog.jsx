@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 
-export function LoginDialog({ error, onSubmit, onClose, canClose }) {
+export function LoginDialog({ error, onSubmit, onClose, onGuest, canClose }) {
   const [apiKey, setApiKey] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -54,6 +54,11 @@ export function LoginDialog({ error, onSubmit, onClose, canClose }) {
         />
         {error && <div className="dialog-error">{error}</div>}
         <div className="dialog-actions">
+          {!canClose && (
+            <button type="button" className="secondary" onClick={onGuest}>
+              Try as guest
+            </button>
+          )}
           {canClose && (
             <button type="button" className="secondary" onClick={onClose}>
               Cancel
