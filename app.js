@@ -415,8 +415,12 @@ export function createApp({ redis, es, writeKey, readKey, config = {}, distDir, 
       timestamp: bucket.key_as_string ?? new Date(bucket.key).toISOString(),
       count: bucket.doc_count,
     }));
-    return stats;
-  }
+       return stats;
+  } // end of loadEsStats
+
+  // Short cache + request coalescing: many dashboards polling never multiply ES aggregations
+  const statsCache = { at: 0, value: null, inflight: null };
+
   function getEsStats() {
     if (statsCache.value && Date.now() - statsCache.at < cfg.STATS_CACHE_TTL_MS) {
       return Promise.resolve(statsCache.value);
