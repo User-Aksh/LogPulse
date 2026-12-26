@@ -359,7 +359,7 @@ export function createApp({ redis, es, writeKey, readKey, config = {}, distDir, 
     timeline: [],
   });
 
-  async function loadEsStats() {
+    async function loadEsStats() {
     let result;
     try {
       result = await es.search({
@@ -368,7 +368,14 @@ export function createApp({ redis, es, writeKey, readKey, config = {}, distDir, 
         track_total_hits: true,
         aggs: {
           by_level: { terms: { field: 'level', size: 10 } },
-          services: { terms: { field: 'service', size: cfg.SERVICES_LIMIT } },
+          services: {
+            terms: { field: 'service', size: cfg.SERVICES_LIMIT },
+            // per-service values the "Source details" table needs
+            aggs: {
+              errors: { filter: { term: { level: 'ERROR' } } },
+              latest: { max: { field: '@timestamp' } },
+            },
+          },
           service_count: { cardinality: { field: 'service' } },
           active: {
             filter: {
@@ -397,6 +404,8 @@ export function createApp({ redis, es, writeKey, readKey, config = {}, distDir, 
     stats.services = (aggs.services?.buckets ?? []).map((bucket) => ({
       name: bucket.key,
       count: bucket.doc_count,
+      errors: bucket.errors?.doc_count ?? 0,
+      latestTimestamp: bucket.latest?.value_as_string ?? null,
     }));
     stats.totalServices = Math.max(aggs.service_count?.value ?? 0, stats.services.length);
     stats.servicesTruncated = (aggs.services?.sum_other_doc_count ?? 0) > 0;
@@ -408,10 +417,6 @@ export function createApp({ redis, es, writeKey, readKey, config = {}, distDir, 
     }));
     return stats;
   }
-
-  // Short cache + request coalescing: many dashboards polling never multiply ES aggregations
-  const statsCache = { at: 0, value: null, inflight: null };
-
   function getEsStats() {
     if (statsCache.value && Date.now() - statsCache.at < cfg.STATS_CACHE_TTL_MS) {
       return Promise.resolve(statsCache.value);
