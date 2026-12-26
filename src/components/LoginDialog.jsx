@@ -36,7 +36,13 @@ export function LoginDialog({ error, onSubmit, onClose, onGuest, canClose }) {
             ×
           </button>
         )}
-        <div className="dialog-icon">⌘</div>
+        <img
+  src="/logo.png"
+  alt="LogPulse logo"
+  width="34"
+  height="34"
+  style={{ display: 'block', borderRadius: 8, objectFit: 'cover' }}
+/>
         <h2>Sign in to LogPulse</h2>
         <p>
           Enter your read-only API key to start a secure <code>HttpOnly</code> session cookie.
