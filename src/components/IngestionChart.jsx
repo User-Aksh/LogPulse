@@ -46,7 +46,6 @@ export function IngestionChart({ timeline }) {
         <svg
           className="chart-svg"
           viewBox={`0 0 ${width} ${height}`}
-          preserveAspectRatio="none"
           role="img"
           aria-label="Log ingestion timeline"
         >

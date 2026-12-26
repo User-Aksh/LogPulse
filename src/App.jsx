@@ -123,7 +123,7 @@ export function App() {
         />
         <section className="content">
           {guest.active && (
-            <div className="dialog-error" style={{ margin: '0 0 16px' }}>
+            <div className="demo-note">
               Guest demo: sample data saved in this browser.
             </div>
           )}

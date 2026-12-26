@@ -13,20 +13,22 @@ export function IngestPanel({ ingesting, history, canClear, onIngest, onClear, o
       {ingesting && (
         <div className="graph-panel" style={{ flex: '1 1 240px', margin: 0, padding: 12 }}>
           <svg viewBox="0 0 400 80" width="100%" height="80" preserveAspectRatio="none" aria-hidden="true">
+            <path d={`${path} V80 H0 Z`} fill="#318c63" fillOpacity="0.14" />
             <path d={path} fill="none" stroke="#318c63" strokeWidth="2" vectorEffect="non-scaling-stroke" />
           </svg>
-          <div className="metric-note" role="status">
-            Real-time ingestion: {count} of {INGEST_TOTAL} logs
+          <div role="status">
+            <span className="metric-value">{count}</span>
+            <span className="metric-note"> of {INGEST_TOTAL} logs ingested</span>
           </div>
         </div>
       )}
-      <button type="button" className="session-button" onClick={onIngest} disabled={ingesting}>
+      <button type="button" className="ingest-button" onClick={onIngest} disabled={ingesting}>
         {ingesting ? 'Ingesting…' : 'Ingest'}
       </button>
       <button type="button" className="session-button" onClick={onClear} disabled={!canClear}>
         Clear logs
       </button>
-      <button type="button" className="session-button" onClick={onExit}>
+      <button type="button" className="link-button" onClick={onExit}>
         Exit demo
       </button>
     </div>
